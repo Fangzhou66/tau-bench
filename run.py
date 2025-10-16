@@ -1,13 +1,30 @@
 # Copyright Sierra
 
 import argparse
+import os
 from tau_bench.types import RunConfig
 from tau_bench.run import run
 from litellm import provider_list
 from tau_bench.envs.user import UserStrategy
 
 
+def _get_env(name: str) -> str | None:
+    value = os.getenv(name)
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped if stripped else None
+
+
 def parse_args() -> RunConfig:
+    default_model = _get_env("TAU_BENCH_MODEL")
+    default_model_provider = _get_env("TAU_BENCH_MODEL_PROVIDER")
+    default_user_model = _get_env("TAU_BENCH_USER_MODEL")
+    default_user_model_provider = _get_env("TAU_BENCH_USER_MODEL_PROVIDER")
+    default_summary_model = _get_env("TAU_BENCH_SUMMARY_MODEL")
+    default_summary_model_provider = _get_env("TAU_BENCH_SUMMARY_MODEL_PROVIDER")
+    default_summary_effort = _get_env("TAU_BENCH_SUMMARY_EFFORT")
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--num-trials", type=int, default=1)
     parser.add_argument(
@@ -16,37 +33,39 @@ def parse_args() -> RunConfig:
     parser.add_argument(
         "--model",
         type=str,
+        default=default_model,
         help="The model to use for the agent",
     )
     parser.add_argument(
         "--model-provider",
         type=str,
         choices=provider_list,
+        default=default_model_provider,
         help="The model provider for the agent",
     )
     parser.add_argument(
         "--user-model",
         type=str,
-        default="gpt-4o",
+        default=default_user_model or "gpt-4o",
         help="The model to use for the user simulator",
     )
     parser.add_argument(
         "--summary-model",
         type=str,
-        default="gpt-5-mini-2025-08-07",
+        default=default_summary_model or "gpt-5-mini-2025-08-07",
         help="The model to use for intermediate summaries",
     )
     parser.add_argument(
         "--summary-model-provider",
         type=str,
         choices=provider_list,
-        default=None,
+        default=default_summary_model_provider,
         help="The model provider for intermediate summaries (defaults to --model-provider)",
     )
     parser.add_argument(
         "--summary-effort",
         type=str,
-        default="medium",
+        default=default_summary_effort or "medium",
         choices=["low", "medium", "high"],
         help="Reasoning effort setting for summary calls",
     )
@@ -54,6 +73,7 @@ def parse_args() -> RunConfig:
         "--user-model-provider",
         type=str,
         choices=provider_list,
+        default=default_user_model_provider,
         help="The model provider for the user simulator",
     )
     parser.add_argument(
@@ -90,6 +110,21 @@ def parse_args() -> RunConfig:
     parser.add_argument("--user-strategy", type=str, default="llm", choices=[item.value for item in UserStrategy])
     parser.add_argument("--few-shot-displays-path", type=str, help="Path to a jsonlines file containing few shot displays")
     args = parser.parse_args()
+
+    missing_flags = []
+    if args.model is None:
+        missing_flags.append("--model or TAU_BENCH_MODEL")
+    if args.model_provider is None:
+        missing_flags.append("--model-provider or TAU_BENCH_MODEL_PROVIDER")
+    resolved_user_model_provider = args.user_model_provider or args.model_provider
+    if resolved_user_model_provider is None:
+        missing_flags.append("--user-model-provider or TAU_BENCH_USER_MODEL_PROVIDER")
+    if missing_flags:
+        formatted = ", ".join(missing_flags)
+        raise ValueError(f"Missing required configuration: {formatted}")
+
+    args.user_model_provider = resolved_user_model_provider
+
     print(args)
     return RunConfig(
         model_provider=args.model_provider,

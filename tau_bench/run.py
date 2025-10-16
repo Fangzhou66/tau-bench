@@ -30,7 +30,15 @@ def run(config: RunConfig) -> List[EnvRunResult]:
 
     random.seed(config.seed)
     time_str = datetime.now().strftime("%m%d%H%M%S")
-    ckpt_path = f"{config.log_dir}/{config.agent_strategy}-{config.model.split('/')[-1]}-{config.temperature}_range_{config.start_index}-{config.end_index}_user-{config.user_model}-{config.user_strategy}_{time_str}.json"
+    model_name = config.model.split("/")[-1] if config.model else "unknown-model"
+    user_model_name = (
+        config.user_model.split("/")[-1] if config.user_model else "unknown-user-model"
+    )
+    ckpt_path = (
+        f"{config.log_dir}/{config.agent_strategy}-{model_name}-{config.temperature}"
+        f"_range_{config.start_index}-{config.end_index}_user-{user_model_name}-"
+        f"{config.user_strategy}_{time_str}.json"
+    )
     if not os.path.exists(config.log_dir):
         os.makedirs(config.log_dir)
 
@@ -52,6 +60,7 @@ def run(config: RunConfig) -> List[EnvRunResult]:
     )
     results: List[EnvRunResult] = []
     lock = multiprocessing.Lock()
+    memories: List[str] = []
     if config.task_ids and len(config.task_ids) > 0:
         print(f"Running tasks {config.task_ids} (checkpoint path: {ckpt_path})")
     else:
@@ -67,6 +76,8 @@ def run(config: RunConfig) -> List[EnvRunResult]:
             random.shuffle(idxs)
 
         def _run(idx: int) -> EnvRunResult:
+            with lock:
+                current_memories = list(memories)
             isolated_env = get_env(
                 config.env,
                 user_strategy=config.user_strategy,
@@ -81,6 +92,7 @@ def run(config: RunConfig) -> List[EnvRunResult]:
                 res = agent.solve(
                     env=isolated_env,
                     task_index=idx,
+                    memories=current_memories,
                 )
                 result = EnvRunResult(
                     task_id=idx,
@@ -103,6 +115,16 @@ def run(config: RunConfig) -> List[EnvRunResult]:
                 result.info,
             )
             print("-----")
+            summaries = res.info.get("summaries") if isinstance(res.info, dict) else None
+            new_memory_items: List[str] = []
+            if summaries:
+                for summary_entry in summaries:
+                    if (
+                        isinstance(summary_entry, dict)
+                        and summary_entry.get("type") == "task"
+                        and isinstance(summary_entry.get("summary"), str)
+                    ):
+                        new_memory_items.append(summary_entry["summary"])
             with lock:
                 data = []
                 if os.path.exists(ckpt_path):
@@ -110,6 +132,8 @@ def run(config: RunConfig) -> List[EnvRunResult]:
                         data = json.load(f)
                 with open(ckpt_path, "w") as f:
                     json.dump(data + [result.model_dump()], f, indent=2)
+                if new_memory_items:
+                    memories.append(new_memory_items[-1])
             return result
 
         with ThreadPoolExecutor(max_workers=config.max_concurrency) as executor:

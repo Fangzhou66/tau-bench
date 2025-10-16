@@ -29,7 +29,7 @@ class ChatReActAgent(Agent):
         summary_effort: str = "medium",
     ) -> None:
         instruction = REACT_INSTRUCTION if use_reasoning else ACT_INSTRUCTION
-        self.prompt = (
+        self.base_prompt = (
             wiki + "\n#Available tools\n" + json.dumps(tools_info) + instruction
         )
         self.model = model
@@ -66,62 +66,41 @@ class ChatReActAgent(Agent):
         return message.model_dump(), action, res._hidden_params["response_cost"]
 
     def solve(
-        self, env: Env, task_index: Optional[int] = None, max_num_steps: int = 30
+        self,
+        env: Env,
+        task_index: Optional[int] = None,
+        max_num_steps: int = 30,
+        memories: Optional[List[str]] = None,
     ) -> SolveResult:
         response = env.reset(task_index=task_index)
         reward = 0.0
+        memory_section = ""
+        if memories:
+            joined_memories = "\n\n".join(memories)
+            memory_section = f"\n\n# Memory Items\n{joined_memories}"
+        prompt = f"{self.base_prompt}{memory_section}"
         messages: List[Dict[str, Any]] = [
-            {"role": "system", "content": self.prompt},
+            {"role": "system", "content": prompt},
             {"role": "user", "content": response.observation},
         ]
+        task_instruction: Optional[str] = None
+        if getattr(response.info, "task", None) is not None:
+            task_instruction = getattr(response.info.task, "instruction", None)
         total_cost = 0.0
         info = {}
-        summaries: List[Dict[str, Any]] = []
         summarizer = ConversationSummarizer(
             model=self.summary_model,
             provider=self.summary_provider,
             effort=self.summary_effort,
         )
-        question_number = 0
-
-        def record_summary(latest_user_message: str) -> None:
-            nonlocal question_number
-            if latest_user_message is None:
-                return
-            trimmed = latest_user_message.strip()
-            if not trimmed or trimmed == "###STOP###":
-                return
-            question_number += 1
-            try:
-                summary_text = summarizer.summarize(
-                    question_number=question_number,
-                    messages=messages,
-                    latest_user_message=latest_user_message,
-                )
-                summaries.append(
-                    {
-                        "question_number": question_number,
-                        "summary": summary_text,
-                    }
-                )
-                print(f"[Summary q{question_number}] {summary_text}")
-            except Exception as err:
-                summaries.append(
-                    {
-                        "question_number": question_number,
-                        "error": str(err),
-                    }
-                )
-                print(f"[Summary q{question_number} ERROR] {err}")
-
-        record_summary(response.observation)
+        task_summary: Optional[str] = None
+        summary_error: Optional[str] = None
         for _ in range(max_num_steps):
             message, action, cost = self.generate_next_step(messages)
             response = env.step(action)
             obs = response.observation
             reward = response.reward
             info = {**info, **response.info.model_dump()}
-            latest_user_message = response.observation if response.info.source == "user" else None
             if action.name != RESPOND_ACTION_NAME:
                 obs = "API output: " + obs
             messages.extend(
@@ -131,12 +110,30 @@ class ChatReActAgent(Agent):
                 ]
             )
             total_cost += cost
-            if latest_user_message is not None:
-                record_summary(latest_user_message)
             if response.done:
                 break
-        if summaries:
-            info["summaries"] = summaries
+        def _status_from_reward(value: float) -> str:
+            return "success" if abs(value - 1.0) <= 1e-6 else "failure"
+
+        try:
+            task_summary = summarizer.summarize_task(
+                messages=messages,
+                reward=reward,
+                user_query=task_instruction or response.observation,
+            )
+            print(f"[Task Summary] {task_summary}")
+        except Exception as err:
+            summary_error = str(err)
+            print(f"[Task Summary ERROR] {err}")
+
+        if task_summary is not None:
+            info["summaries"] = [
+                {"type": "task", "status": _status_from_reward(reward), "summary": task_summary}
+            ]
+        elif summary_error is not None:
+            info["summaries"] = [
+                {"type": "task", "status": _status_from_reward(reward), "error": summary_error}
+            ]
         return SolveResult(
             messages=messages,
             reward=reward,

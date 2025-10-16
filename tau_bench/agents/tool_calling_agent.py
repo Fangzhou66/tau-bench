@@ -32,56 +32,36 @@ class ToolCallingAgent(Agent):
         self.summary_effort = summary_effort
 
     def solve(
-        self, env: Env, task_index: Optional[int] = None, max_num_steps: int = 30
+        self,
+        env: Env,
+        task_index: Optional[int] = None,
+        max_num_steps: int = 30,
+        memories: Optional[List[str]] = None,
     ) -> SolveResult:
         total_cost = 0.0
         env_reset_res = env.reset(task_index=task_index)
         obs = env_reset_res.observation
         info = env_reset_res.info.model_dump()
+        task_instruction: Optional[str] = None
+        if getattr(env_reset_res.info, "task", None) is not None:
+            task_instruction = getattr(env_reset_res.info.task, "instruction", None)
         reward = 0.0
+        memory_section = ""
+        if memories:
+            joined_memories = "\n\n".join(memories)
+            memory_section = f"\n\n# Memory Items\n{joined_memories}"
         messages: List[Dict[str, Any]] = [
-            {"role": "system", "content": self.wiki},
+            {"role": "system", "content": f"{self.wiki}{memory_section}"},
             {"role": "user", "content": obs},
         ]
-        summaries: List[Dict[str, Any]] = []
         summarizer = ConversationSummarizer(
             model=self.summary_model,
             provider=self.summary_provider,
             effort=self.summary_effort,
         )
-        question_number = 0
+        task_summary: Optional[str] = None
+        summary_error: Optional[str] = None
 
-        def record_summary(latest_user_message: str) -> None:
-            nonlocal question_number
-            if latest_user_message is None:
-                return
-            trimmed = latest_user_message.strip()
-            if not trimmed or trimmed == "###STOP###":
-                return
-            question_number += 1
-            try:
-                summary_text = summarizer.summarize(
-                    question_number=question_number,
-                    messages=messages,
-                    latest_user_message=latest_user_message,
-                )
-                summaries.append(
-                    {
-                        "question_number": question_number,
-                        "summary": summary_text,
-                    }
-                )
-                print(f"[Summary q{question_number}] {summary_text}")
-            except Exception as err:
-                summaries.append(
-                    {
-                        "question_number": question_number,
-                        "error": str(err),
-                    }
-                )
-                print(f"[Summary q{question_number} ERROR] {err}")
-
-        record_summary(obs)
         for _ in range(max_num_steps):
             res = completion(
                 messages=messages,
@@ -116,12 +96,32 @@ class ToolCallingAgent(Agent):
                         {"role": "user", "content": env_response.observation},
                     ]
                 )
-                if env_response.info.source == "user":
-                    record_summary(env_response.observation)
             if env_response.done:
                 break
-        if summaries:
-            info["summaries"] = summaries
+
+        def _status_from_reward(value: float) -> str:
+            return "success" if abs(value - 1.0) <= 1e-6 else "failure"
+
+        try:
+            task_summary = summarizer.summarize_task(
+                messages=messages,
+                reward=reward,
+                user_query=task_instruction or obs,
+            )
+            print(f"[Task Summary] {task_summary}")
+        except Exception as err:
+            summary_error = str(err)
+            print(f"[Task Summary ERROR] {err}")
+
+        if task_summary is not None:
+            info["summaries"] = [
+                {"type": "task", "status": _status_from_reward(reward), "summary": task_summary}
+            ]
+        elif summary_error is not None:
+            info["summaries"] = [
+                {"type": "task", "status": _status_from_reward(reward), "error": summary_error}
+            ]
+
         return SolveResult(
             reward=reward,
             info=info,
