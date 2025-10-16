@@ -35,17 +35,21 @@ class HumanUserSimulationEnv(BaseUserSimulationEnv):
 
 
 class LLMUserSimulationEnv(BaseUserSimulationEnv):
-    def __init__(self, model: str, provider: str) -> None:
+    def __init__(self, model: str, provider: str, temperature: float = 0.0) -> None:
         super().__init__()
         self.messages: List[Dict[str, Any]] = []
         self.model = model
         self.provider = provider
+        self.temperature = temperature
         self.total_cost = 0.0
         self.reset()
 
     def generate_next_message(self, messages: List[Dict[str, Any]]) -> str:
         res = completion(
-            model=self.model, custom_llm_provider=self.provider, messages=messages
+            model=self.model,
+            custom_llm_provider=self.provider,
+            messages=messages,
+            temperature=self.temperature,
         )
         message = res.choices[0].message
         self.messages.append(message.model_dump())
@@ -86,8 +90,8 @@ Rules:
 
 
 class ReactUserSimulationEnv(LLMUserSimulationEnv):
-    def __init__(self, model: str, provider: str) -> None:
-        super().__init__(model=model, provider=provider)
+    def __init__(self, model: str, provider: str, temperature: float = 0.0) -> None:
+        super().__init__(model=model, provider=provider, temperature=temperature)
         self.reset()
 
     def build_system_prompt(self, instruction: Optional[str]) -> str:
@@ -116,7 +120,10 @@ User Response:
 
     def generate_next_message(self, messages: List[Dict[str, Any]]) -> str:
         res = completion(
-            model=self.model, custom_llm_provider=self.provider, messages=messages
+            model=self.model,
+            custom_llm_provider=self.provider,
+            messages=messages,
+            temperature=self.temperature,
         )
         message = res.choices[0].message
         self.messages.append(message.model_dump())
@@ -154,10 +161,13 @@ User Response:
 
 
 class VerifyUserSimulationEnv(LLMUserSimulationEnv):
-    def __init__(self, model: str, provider: str, max_attempts: int = 3) -> None:
+    def __init__(
+        self, model: str, provider: str, max_attempts: int = 3, temperature: float = 0.0
+    ) -> None:
         self.model = model
         self.provider = provider
         self.max_attempts = max_attempts
+        self.temperature = temperature
         self.reset()
 
     def generate_next_message(self, messages: List[Dict[str, Any]]) -> str:
@@ -165,11 +175,20 @@ class VerifyUserSimulationEnv(LLMUserSimulationEnv):
         cur_message = None
         while attempts < self.max_attempts:
             res = completion(
-                model=self.model, custom_llm_provider=self.provider, messages=messages
+                model=self.model,
+                custom_llm_provider=self.provider,
+                messages=messages,
+                temperature=self.temperature,
             )
             cur_message = res.choices[0].message
             self.total_cost = res._hidden_params["response_cost"]
-            if verify(self.model, self.provider, cur_message, messages):
+            if verify(
+                self.model,
+                self.provider,
+                cur_message,
+                messages,
+                temperature=self.temperature,
+            ):
                 self.messages.append(cur_message.model_dump())
                 return cur_message.content
             attempts += 1
@@ -204,7 +223,11 @@ def map_role_label(role: str) -> str:
 
 
 def verify(
-    model: str, provider: str, response: str, messages: List[Dict[str, Any]]
+    model: str,
+    provider: str,
+    response: str,
+    messages: List[Dict[str, Any]],
+    temperature: float = 0.0,
 ) -> bool:
     transcript = "\n".join(
         [
@@ -228,12 +251,17 @@ Classification:"""
         model=model,
         custom_llm_provider=provider,
         messages=[{"role": "user", "content": prompt}],
+        temperature=temperature,
     )
     return "true" in res.choices[0].message.content.lower()
 
 
 def reflect(
-    model: str, provider: str, response: str, messages: List[Dict[str, Any]]
+    model: str,
+    provider: str,
+    response: str,
+    messages: List[Dict[str, Any]],
+    temperature: float = 0.0,
 ) -> str:
     transcript = "\n".join(
         [
@@ -262,31 +290,55 @@ Response:
         model=model,
         custom_llm_provider=provider,
         messages=[{"role": "user", "content": prompt}],
+        temperature=temperature,
     )
     _, response = res.choices[0].message.content.split("Response:")
     return response.strip()
 
 
 class ReflectionUserSimulationEnv(LLMUserSimulationEnv):
-    def __init__(self, model: str, provider: str, max_attempts: int = 2) -> None:
+    def __init__(
+        self,
+        model: str,
+        provider: str,
+        max_attempts: int = 2,
+        temperature: float = 0.0,
+    ) -> None:
         self.model = model
         self.provider = provider
         self.max_attempts = max_attempts
+        super().__init__(model=model, provider=provider, temperature=temperature)
         self.reset()
 
     def generate_next_message(self, messages: List[Dict[str, Any]]) -> str:
         cur_messages = messages.copy()
         initial_response = super().generate_next_message(cur_messages)
-        if verify(self.model, self.provider, initial_response, cur_messages):
+        if verify(
+            self.model,
+            self.provider,
+            initial_response,
+            cur_messages,
+            temperature=self.temperature,
+        ):
             return initial_response
         attempts = 1
         while attempts < self.max_attempts:
             new_message = reflect(
-                self.model, self.provider, initial_response, cur_messages
+                self.model,
+                self.provider,
+                initial_response,
+                cur_messages,
+                temperature=self.temperature,
             )
             cur_messages.append({"role": "user", "content": new_message})
             new_response = super().generate_next_message(cur_messages)
-            if verify(self.model, self.provider, new_response, cur_messages):
+            if verify(
+                self.model,
+                self.provider,
+                new_response,
+                cur_messages,
+                temperature=self.temperature,
+            ):
                 return new_response
             attempts += 1
         return initial_response
@@ -321,6 +373,7 @@ def load_user(
     user_strategy: Union[str, UserStrategy],
     model: Optional[str] = "gpt-4o",
     provider: Optional[str] = None,
+    temperature: float = 0.0,
 ) -> BaseUserSimulationEnv:
     if isinstance(user_strategy, str):
         user_strategy = UserStrategy(user_strategy)
@@ -331,23 +384,31 @@ def load_user(
             raise ValueError("LLM user strategy requires a model")
         if provider is None:
             raise ValueError("LLM user strategy requires a model provider")
-        return LLMUserSimulationEnv(model=model, provider=provider)
+        return LLMUserSimulationEnv(
+            model=model, provider=provider, temperature=temperature
+        )
     elif user_strategy == UserStrategy.REACT:
         if model is None:
             raise ValueError("React user strategy requires a model")
         if provider is None:
             raise ValueError("React user strategy requires a model provider")
-        return ReactUserSimulationEnv(model=model, provider=provider)
+        return ReactUserSimulationEnv(
+            model=model, provider=provider, temperature=temperature
+        )
     elif user_strategy == UserStrategy.VERIFY:
         if model is None:
             raise ValueError("Verify user strategy requires a model")
         if provider is None:
             raise ValueError("Verify user strategy requires a model provider")
-        return VerifyUserSimulationEnv(model=model, provider=provider)
+        return VerifyUserSimulationEnv(
+            model=model, provider=provider, temperature=temperature
+        )
     elif user_strategy == UserStrategy.REFLECTION:
         if model is None:
             raise ValueError("Reflection user strategy requires a model")
         if provider is None:
             raise ValueError("Reflection user strategy requires a model provider")
-        return ReflectionUserSimulationEnv(model=model, provider=provider)
+        return ReflectionUserSimulationEnv(
+            model=model, provider=provider, temperature=temperature
+        )
     raise ValueError(f"Unknown user strategy {user_strategy}")

@@ -15,6 +15,16 @@ from tau_bench.agents.base import Agent
 from tau_bench.types import EnvRunResult, RunConfig
 from litellm import provider_list
 from tau_bench.envs.user import UserStrategy
+from tau_bench.memory_utils import compress_memories, count_tokens
+
+MEMORY_TOKEN_LIMIT = int(os.getenv("TAU_BENCH_MEMORY_TOKEN_LIMIT", "8000"))
+ENABLE_MEMORY_COMPRESSION = os.getenv("TAU_BENCH_ENABLE_MEMORY_COMPRESSION", "0").strip().lower() not in {"0", "false", "no", ""}
+
+
+def _memory_token_count(memory_items: List[str]) -> int:
+    if not memory_items:
+        return 0
+    return count_tokens("\n\n".join(memory_items))
 
 
 def run(config: RunConfig) -> List[EnvRunResult]:
@@ -49,6 +59,7 @@ def run(config: RunConfig) -> List[EnvRunResult]:
         user_model=config.user_model,
         user_provider=config.user_model_provider,
         task_split=config.task_split,
+        user_temperature=config.user_temperature,
     )
     agent = agent_factory(
         tools_info=env.tools_info,
@@ -85,20 +96,22 @@ def run(config: RunConfig) -> List[EnvRunResult]:
                 task_split=config.task_split,
                 user_provider=config.user_model_provider,
                 task_index=idx,
+                user_temperature=config.user_temperature,
             )
 
             print(f"Running task {idx}")
+            solve_result = None
             try:
-                res = agent.solve(
+                solve_result = agent.solve(
                     env=isolated_env,
                     task_index=idx,
                     memories=current_memories,
                 )
                 result = EnvRunResult(
                     task_id=idx,
-                    reward=res.reward,
-                    info=res.info,
-                    traj=res.messages,
+                    reward=solve_result.reward,
+                    info=solve_result.info,
+                    traj=solve_result.messages,
                     trial=i,
                 )
             except Exception as e:
@@ -115,7 +128,8 @@ def run(config: RunConfig) -> List[EnvRunResult]:
                 result.info,
             )
             print("-----")
-            summaries = res.info.get("summaries") if isinstance(res.info, dict) else None
+            info_dict = result.info if isinstance(result.info, dict) else None
+            summaries = info_dict.get("summaries") if info_dict else None
             new_memory_items: List[str] = []
             if summaries:
                 for summary_entry in summaries:
@@ -125,6 +139,7 @@ def run(config: RunConfig) -> List[EnvRunResult]:
                         and isinstance(summary_entry.get("summary"), str)
                     ):
                         new_memory_items.append(summary_entry["summary"])
+            compress_input: List[str] | None = None
             with lock:
                 data = []
                 if os.path.exists(ckpt_path):
@@ -134,6 +149,35 @@ def run(config: RunConfig) -> List[EnvRunResult]:
                     json.dump(data + [result.model_dump()], f, indent=2)
                 if new_memory_items:
                     memories.append(new_memory_items[-1])
+                    if _memory_token_count(memories) > MEMORY_TOKEN_LIMIT:
+                        compress_input = list(memories)
+            if compress_input is not None:
+                latest_memory = compress_input[-1] if compress_input else None
+                earlier_memories = compress_input[:-1] if len(compress_input) > 1 else []
+                compressed_memories: List[str]
+                if ENABLE_MEMORY_COMPRESSION and earlier_memories:
+                    provider = config.summary_model_provider or config.model_provider
+                    if provider is None:
+                        compressed_memories = [latest_memory] if latest_memory else []
+                    else:
+                        try:
+                            compressed_memories = compress_memories(
+                                memories=earlier_memories,
+                                latest_memory=latest_memory,
+                                model=config.summary_model,
+                                provider=provider,
+                                reasoning_effort=config.summary_effort,
+                            )
+                        except Exception as err:
+                            print(f"[Memory compression ERROR] {err}")
+                            compressed_memories = [latest_memory] if latest_memory else []
+                else:
+                    # compression disabled: keep only the latest memory to stay within limits
+                    compressed_memories = [latest_memory] if latest_memory else []
+                if _memory_token_count(compressed_memories) > MEMORY_TOKEN_LIMIT:
+                    compressed_memories = [latest_memory] if latest_memory else []
+                with lock:
+                    memories[:] = [m for m in compressed_memories if m]
             return result
 
         with ThreadPoolExecutor(max_workers=config.max_concurrency) as executor:

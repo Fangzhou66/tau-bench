@@ -2,6 +2,7 @@
 
 import argparse
 import os
+from typing import Any, List
 from tau_bench.types import RunConfig
 from tau_bench.run import run
 from litellm import provider_list
@@ -50,6 +51,12 @@ def parse_args() -> RunConfig:
         help="The model to use for the user simulator",
     )
     parser.add_argument(
+        "--user-temperature",
+        type=float,
+        default=float(_get_env("TAU_BENCH_USER_TEMPERATURE") or 0.0),
+        help="Sampling temperature for the user simulator",
+    )
+    parser.add_argument(
         "--summary-model",
         type=str,
         default=default_summary_model or "gpt-5-mini-2025-08-07",
@@ -85,7 +92,7 @@ def parse_args() -> RunConfig:
     parser.add_argument(
         "--temperature",
         type=float,
-        default=0.0,
+        default=float(_get_env("TAU_BENCH_TEMPERATURE") or 0.0),
         help="The sampling temperature for the action model",
     )
     parser.add_argument(
@@ -131,6 +138,7 @@ def parse_args() -> RunConfig:
         user_model_provider=args.user_model_provider,
         model=args.model,
         user_model=args.user_model,
+        user_temperature=args.user_temperature,
         summary_model=args.summary_model,
         summary_model_provider=args.summary_model_provider or args.model_provider,
         summary_effort=args.summary_effort,
@@ -158,3 +166,64 @@ def main():
 
 if __name__ == "__main__":
     main()
+MEMORY_TOKEN_LIMIT = int(os.getenv("TAU_BENCH_MEMORY_TOKEN_LIMIT", "18000"))
+
+
+def _memory_token_count(memory_items: list[str]) -> int:
+    if not memory_items:
+        return 0
+    return approx_num_tokens("\n\n".join(memory_items))
+
+
+def _summarize_memory_block(memories: list[str], config: RunConfig) -> str:
+    provider = config.summary_model_provider or config.model_provider
+    if provider is None:
+        raise ValueError("No summary provider available for memory compression")
+    instructions = (
+        "You are condensing prior agent memory items so that future tasks still benefit "
+        "from the lessons learned.\n"
+        "Combine the provided memory items into at most 3 new memory items.\n"
+        "Keep the Markdown format exactly as:\n"
+        "# Memory Item i\n"
+        "## Title: ...\n"
+        "## Description: ...\n"
+        "## Content: ...\n"
+        "Focus on generalisable insights, avoid specific IDs or string literals."
+    )
+    content = "\n\n".join(memories)
+    kwargs: dict[str, Any] = {}
+    if config.summary_effort:
+        kwargs["reasoning"] = {"effort": config.summary_effort}
+    res = completion(
+        model=config.summary_model,
+        custom_llm_provider=provider,
+        messages=[
+            {"role": "system", "content": "You summarise agent memory items for future tasks."},
+            {
+                "role": "user",
+                "content": f"{instructions}\n\n# Existing Memory Items\n{content}",
+            },
+        ],
+        **kwargs,
+    )
+    return res.choices[0].message.content.strip()
+
+
+def _compress_memories_if_needed(memories_snapshot: list[str], config: RunConfig) -> list[str]:
+    if _memory_token_count(memories_snapshot) <= MEMORY_TOKEN_LIMIT:
+        return memories_snapshot
+    if len(memories_snapshot) <= 1:
+        return memories_snapshot
+    latest = memories_snapshot[-1]
+    earlier = memories_snapshot[:-1]
+    try:
+        compressed = _summarize_memory_block(earlier, config)
+    except Exception as err:
+        print(f"[Memory compression ERROR] {err}")
+        return [latest]
+    if not compressed:
+        return [latest]
+    new_memories = [compressed, latest]
+    if _memory_token_count(new_memories) > MEMORY_TOKEN_LIMIT:
+        return [latest]
+    return new_memories
