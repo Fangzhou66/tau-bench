@@ -75,6 +75,8 @@ class RunConfig(BaseModel):
     model: str
     user_model: str = "gpt-4o"
     user_temperature: float = 0.0
+    enable_memory_summaries: bool = False
+    enable_task_summaries: bool = True
     summary_model: str = "gpt-5-mini-2025-08-07"
     summary_model_provider: Optional[str] = None
     summary_effort: str = "medium"
@@ -92,3 +94,4 @@ class RunConfig(BaseModel):
     shuffle: int = 0
     user_strategy: str = "llm"
     few_shot_displays_path: Optional[str] = None
+    repeat_per_task: bool = False

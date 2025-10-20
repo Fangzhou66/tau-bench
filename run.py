@@ -2,7 +2,7 @@
 
 import argparse
 import os
-from typing import Any, List
+from typing import List
 from tau_bench.types import RunConfig
 from tau_bench.run import run
 from litellm import provider_list
@@ -17,6 +17,13 @@ def _get_env(name: str) -> str | None:
     return stripped if stripped else None
 
 
+def _get_bool_env(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in {"0", "false", "no", ""}
+
+
 def parse_args() -> RunConfig:
     default_model = _get_env("TAU_BENCH_MODEL")
     default_model_provider = _get_env("TAU_BENCH_MODEL_PROVIDER")
@@ -28,6 +35,11 @@ def parse_args() -> RunConfig:
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--num-trials", type=int, default=1)
+    parser.add_argument(
+        "--repeat-per-task",
+        action="store_true",
+        help="Run each task num-trials times consecutively before moving to the next task",
+    )
     parser.add_argument(
         "--env", type=str, choices=["retail", "airline"], default="retail"
     )
@@ -82,6 +94,36 @@ def parse_args() -> RunConfig:
         choices=provider_list,
         default=default_user_model_provider,
         help="The model provider for the user simulator",
+    )
+    default_memory_enabled = _get_bool_env("TAU_BENCH_ENABLE_MEMORY_SUMMARIES", False)
+    parser.add_argument(
+        "--enable-memory-summaries",
+        dest="enable_memory_summaries",
+        action="store_true",
+        default=default_memory_enabled,
+        help="Persist successful task summaries as memory for later tasks",
+    )
+    parser.add_argument(
+        "--disable-memory-summaries",
+        dest="enable_memory_summaries",
+        action="store_false",
+        help="Disable memory summaries (no prior lessons injected)",
+    )
+    default_task_summary_enabled = _get_bool_env(
+        "TAU_BENCH_ENABLE_TASK_SUMMARIES", True
+    )
+    parser.add_argument(
+        "--enable-task-summaries",
+        dest="enable_task_summaries",
+        action="store_true",
+        default=default_task_summary_enabled,
+        help="Generate per-task summaries",  # keep results annotations
+    )
+    parser.add_argument(
+        "--disable-task-summaries",
+        dest="enable_task_summaries",
+        action="store_false",
+        help="Skip per-task summaries",
     )
     parser.add_argument(
         "--agent-strategy",
@@ -139,6 +181,8 @@ def parse_args() -> RunConfig:
         model=args.model,
         user_model=args.user_model,
         user_temperature=args.user_temperature,
+        enable_memory_summaries=args.enable_memory_summaries,
+        enable_task_summaries=args.enable_task_summaries,
         summary_model=args.summary_model,
         summary_model_provider=args.summary_model_provider or args.model_provider,
         summary_effort=args.summary_effort,
@@ -156,6 +200,7 @@ def parse_args() -> RunConfig:
         shuffle=args.shuffle,
         user_strategy=args.user_strategy,
         few_shot_displays_path=args.few_shot_displays_path,
+        repeat_per_task=args.repeat_per_task,
     )
 
 
@@ -166,64 +211,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-MEMORY_TOKEN_LIMIT = int(os.getenv("TAU_BENCH_MEMORY_TOKEN_LIMIT", "18000"))
-
-
-def _memory_token_count(memory_items: list[str]) -> int:
-    if not memory_items:
-        return 0
-    return approx_num_tokens("\n\n".join(memory_items))
-
-
-def _summarize_memory_block(memories: list[str], config: RunConfig) -> str:
-    provider = config.summary_model_provider or config.model_provider
-    if provider is None:
-        raise ValueError("No summary provider available for memory compression")
-    instructions = (
-        "You are condensing prior agent memory items so that future tasks still benefit "
-        "from the lessons learned.\n"
-        "Combine the provided memory items into at most 3 new memory items.\n"
-        "Keep the Markdown format exactly as:\n"
-        "# Memory Item i\n"
-        "## Title: ...\n"
-        "## Description: ...\n"
-        "## Content: ...\n"
-        "Focus on generalisable insights, avoid specific IDs or string literals."
-    )
-    content = "\n\n".join(memories)
-    kwargs: dict[str, Any] = {}
-    if config.summary_effort:
-        kwargs["reasoning"] = {"effort": config.summary_effort}
-    res = completion(
-        model=config.summary_model,
-        custom_llm_provider=provider,
-        messages=[
-            {"role": "system", "content": "You summarise agent memory items for future tasks."},
-            {
-                "role": "user",
-                "content": f"{instructions}\n\n# Existing Memory Items\n{content}",
-            },
-        ],
-        **kwargs,
-    )
-    return res.choices[0].message.content.strip()
-
-
-def _compress_memories_if_needed(memories_snapshot: list[str], config: RunConfig) -> list[str]:
-    if _memory_token_count(memories_snapshot) <= MEMORY_TOKEN_LIMIT:
-        return memories_snapshot
-    if len(memories_snapshot) <= 1:
-        return memories_snapshot
-    latest = memories_snapshot[-1]
-    earlier = memories_snapshot[:-1]
-    try:
-        compressed = _summarize_memory_block(earlier, config)
-    except Exception as err:
-        print(f"[Memory compression ERROR] {err}")
-        return [latest]
-    if not compressed:
-        return [latest]
-    new_memories = [compressed, latest]
-    if _memory_token_count(new_memories) > MEMORY_TOKEN_LIMIT:
-        return [latest]
-    return new_memories

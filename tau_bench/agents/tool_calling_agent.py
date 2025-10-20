@@ -21,6 +21,7 @@ class ToolCallingAgent(Agent):
         summary_model: str = "gpt-5-mini-2025-08-07",
         summary_provider: str = "openai",
         summary_effort: str = "medium",
+        enable_summaries: bool = True,
     ):
         self.tools_info = tools_info
         self.wiki = wiki
@@ -30,6 +31,7 @@ class ToolCallingAgent(Agent):
         self.summary_model = summary_model
         self.summary_provider = summary_provider
         self.summary_effort = summary_effort
+        self.enable_summaries = enable_summaries
 
     def solve(
         self,
@@ -37,6 +39,7 @@ class ToolCallingAgent(Agent):
         task_index: Optional[int] = None,
         max_num_steps: int = 30,
         memories: Optional[List[str]] = None,
+        summaries_enabled: Optional[bool] = None,
     ) -> SolveResult:
         total_cost = 0.0
         env_reset_res = env.reset(task_index=task_index)
@@ -54,11 +57,14 @@ class ToolCallingAgent(Agent):
             {"role": "system", "content": f"{self.wiki}{memory_section}"},
             {"role": "user", "content": obs},
         ]
-        summarizer = ConversationSummarizer(
-            model=self.summary_model,
-            provider=self.summary_provider,
-            effort=self.summary_effort,
-        )
+        use_summaries = self.enable_summaries if summaries_enabled is None else summaries_enabled
+        summarizer: Optional[ConversationSummarizer] = None
+        if use_summaries:
+            summarizer = ConversationSummarizer(
+                model=self.summary_model,
+                provider=self.summary_provider,
+                effort=self.summary_effort,
+            )
         task_summary: Optional[str] = None
         summary_error: Optional[str] = None
 
@@ -102,25 +108,36 @@ class ToolCallingAgent(Agent):
         def _status_from_reward(value: float) -> str:
             return "success" if abs(value - 1.0) <= 1e-6 else "failure"
 
-        try:
-            task_summary = summarizer.summarize_task(
-                messages=messages,
-                reward=reward,
-                user_query=task_instruction or obs,
-            )
-            print(f"[Task Summary] {task_summary}")
-        except Exception as err:
-            summary_error = str(err)
-            print(f"[Task Summary ERROR] {err}")
+        status = _status_from_reward(reward)
+        should_summarize = summarizer is not None and use_summaries
+        if should_summarize:
+            try:
+                task_summary = summarizer.summarize_task(
+                    messages=messages,
+                    reward=reward,
+                    user_query=task_instruction or obs,
+                )
+                print(f"[Task Summary] {task_summary}")
+            except Exception as err:
+                summary_error = str(err)
+                print(f"[Task Summary ERROR] {err}")
 
-        if task_summary is not None:
-            info["summaries"] = [
-                {"type": "task", "status": _status_from_reward(reward), "summary": task_summary}
-            ]
-        elif summary_error is not None:
-            info["summaries"] = [
-                {"type": "task", "status": _status_from_reward(reward), "error": summary_error}
-            ]
+            if task_summary is not None:
+                info["summaries"] = [
+                    {
+                        "type": "task",
+                        "status": status,
+                        "summary": task_summary,
+                    }
+                ]
+            elif summary_error is not None:
+                info["summaries"] = [
+                    {
+                        "type": "task",
+                        "status": status,
+                        "error": summary_error,
+                    }
+                ]
 
         return SolveResult(
             reward=reward,

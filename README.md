@@ -119,6 +119,17 @@ python run.py --agent-strategy tool-calling --env retail --model gpt-4o --model-
 
 This strategy uses a subsequent LLM verification step to check if the user simulator's response is satisfactory. If not, the user simulator will be prompted to reflect on its response and generate a new response.
 
+### Environment defaults
+
+You can avoid exporting provider/model variables on every invocation by copying `.env.example` to `.env` (or any file you pass to `uv run --env-file`). Edit it with your local values, then run:
+
+```bash
+uv run --env-file .env python run.py --agent-strategy tool-calling --env retail --max-concurrency 1 --start-index 0 --end-index 3
+```
+
+Any CLI flag left unspecified will fall back to the matching `TAU_BENCH_*` environment variable, and LiteLLM will read `OPENAI_LIKE_*` (or other provider-specific) settings from the same file.
+If you omit the summary overrides, the default hosted `gpt-5-2025-08-07` will still be used for trajectory summaries. Set `TAU_BENCH_SUMMARY_USE_REASONING=0` if your summary provider does not accept the experimental `reasoning` parameter.
+
 ## Auto error identification
 
 Often times, it is difficult and time consuming to manually identify specific error locations in trajectories as they can be long and the constraints can be complex. We have provided an auto error identification tool that can do the following:
